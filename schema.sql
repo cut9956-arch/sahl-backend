@@ -69,3 +69,36 @@ CREATE TABLE IF NOT EXISTS lesson_completions (
     path_reordered            INTEGER NOT NULL DEFAULT 0,
     created_at                TEXT NOT NULL
 );
+
+-- ============================================================
+-- نظام الهوية: مستخدمون (طلاب أو مشرفون) + جلسات الدخول
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS users (
+    id                      TEXT PRIMARY KEY,
+    username                TEXT NOT NULL UNIQUE,
+    password_hash           TEXT NOT NULL,          -- salt:hash (PBKDF2)
+    role                    TEXT NOT NULL DEFAULT 'student',  -- 'student' | 'admin'
+    created_at              TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token                   TEXT PRIMARY KEY,
+    user_id                 TEXT NOT NULL REFERENCES users(id),
+    created_at              TEXT NOT NULL,
+    expires_at              TEXT NOT NULL
+);
+
+-- ============================================================
+-- إدارة المحتوى: فيديوهات الدروس التي يرفعها المشرف
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS lesson_videos (
+    id                      TEXT PRIMARY KEY,
+    skill_id                TEXT NOT NULL REFERENCES skills(id),
+    title                   TEXT NOT NULL,
+    video_url               TEXT NOT NULL,
+    description             TEXT DEFAULT '',
+    uploaded_by             TEXT REFERENCES users(id),
+    created_at              TEXT NOT NULL
+);

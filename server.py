@@ -9,6 +9,7 @@
 """
 
 import json
+import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -16,6 +17,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from db import get_connection
 from elo import update_ability, map_ability_to_level, expected_score, recalibrate_difficulty
+from auth import (
+    hash_password, verify_password, new_user_id, create_session,
+    get_user_from_token, extract_bearer_token, now as auth_now,
+)
 
 REORDER_THRESHOLD = 35  # نفس القيمة في التصميم: عتبة إعادة بناء المسار
 ASSESSMENT_MAX_Q = 8
@@ -320,6 +325,229 @@ def question_public(q):
 
 
 # ============================================================
+# نظام الهوية: تسجيل، دخول، خروج
+# ============================================================
+
+@route("POST", r"/api/auth/register")
+def register(handler, match, body):
+    username = (body.get("username") or "").strip()
+    password = body.get("password") or ""
+    if len(username) < 3 or len(password) < 6:
+        return 400, {"error": "اسم المستخدم 3 أحرف على الأقل، وكلمة المرور 6 أحرف على الأقل"}
+
+    conn = get_connection()
+    existing = conn.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
+    if existing:
+        conn.close()
+        return 409, {"error": "اسم المستخدم مستخدم بالفعل"}
+
+    user_id = new_user_id()
+    conn.execute(
+        "INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?, ?, ?, 'student', ?)",
+        (user_id, username, hash_password(password), auth_now()),
+    )
+    # إنشاء سجل الطالب المرتبط (نفس المعرّف) + تهيئة قدرات افتراضية
+    conn.execute(
+        "INSERT INTO students (id, goal, weekly_time_available, created_at) VALUES (?, ?, ?, ?)",
+        (user_id, body.get("goal", ""), body.get("weekly_time_available", 90), auth_now()),
+    )
+    skills = conn.execute("SELECT id FROM skills").fetchall()
+    for s in skills:
+        conn.execute(
+            """INSERT INTO student_abilities (student_id, skill_id, ability_score, confidence_level, last_updated)
+               VALUES (?, ?, 500, 0, ?)""",
+            (user_id, s["id"], auth_now()),
+        )
+    token = create_session(conn, user_id)
+    conn.commit()
+    conn.close()
+    return 200, {"token": token, "student_id": user_id, "role": "student"}
+
+
+@route("POST", r"/api/auth/login")
+def login(handler, match, body):
+    username = (body.get("username") or "").strip()
+    password = body.get("password") or ""
+
+    conn = get_connection()
+    user = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+    if not user or not verify_password(password, user["password_hash"]):
+        conn.close()
+        return 401, {"error": "اسم المستخدم أو كلمة المرور غير صحيحة"}
+
+    token = create_session(conn, user["id"])
+    conn.commit()
+    conn.close()
+    return 200, {"token": token, "student_id": user["id"], "role": user["role"]}
+
+
+@route("POST", r"/api/auth/logout")
+def logout(handler, match, body):
+    token = extract_bearer_token(handler.headers)
+    conn = get_connection()
+    conn.execute("DELETE FROM sessions WHERE token=?", (token,))
+    conn.commit()
+    conn.close()
+    return 200, {"ok": True}
+
+
+def _require_role(conn, handler, role):
+    """يتحقق من صلاحية الطلب؛ يرجع (user, None) أو (None, (status, payload)) عند الرفض."""
+    token = extract_bearer_token(handler.headers)
+    user = get_user_from_token(conn, token)
+    if not user:
+        return None, (401, {"error": "الجلسة غير صالحة، الرجاء تسجيل الدخول"})
+    if role and user["role"] != role:
+        return None, (403, {"error": "هذا الإجراء يتطلب صلاحية مشرف"})
+    return user, None
+
+
+# ============================================================
+# تأسيس حساب المشرف (مرة واحدة فقط، محمي بكلمة سر بيئية)
+# ============================================================
+
+@route("POST", r"/api/admin/bootstrap")
+def admin_bootstrap(handler, match, body):
+    secret = os.environ.get("ADMIN_BOOTSTRAP_SECRET")
+    provided = handler.headers.get("X-Bootstrap-Secret", "")
+    if not secret or provided != secret:
+        return 403, {"error": "كلمة سر التأسيس غير صحيحة أو غير مُفعّلة"}
+
+    username = (body.get("username") or "").strip()
+    password = body.get("password") or ""
+    if len(username) < 3 or len(password) < 8:
+        return 400, {"error": "اسم المستخدم 3 أحرف على الأقل، وكلمة مرور المشرف 8 أحرف على الأقل"}
+
+    conn = get_connection()
+    existing = conn.execute("SELECT id FROM users WHERE role='admin'").fetchone()
+    if existing:
+        conn.close()
+        return 409, {"error": "يوجد حساب مشرف بالفعل"}
+
+    user_id = new_user_id()
+    conn.execute(
+        "INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?, ?, ?, 'admin', ?)",
+        (user_id, username, hash_password(password), auth_now()),
+    )
+    conn.commit()
+    conn.close()
+    return 200, {"ok": True, "message": "تم إنشاء حساب المشرف، يمكنك تسجيل الدخول الآن"}
+
+
+# ============================================================
+# إدارة المحتوى: فيديوهات الدروس (مشرف فقط للكتابة)
+# ============================================================
+
+@route("POST", r"/api/admin/videos")
+def create_video(handler, match, body):
+    conn = get_connection()
+    user, err = _require_role(conn, handler, "admin")
+    if err:
+        conn.close()
+        return err
+    video_id = str(uuid.uuid4())
+    conn.execute(
+        """INSERT INTO lesson_videos (id, skill_id, title, video_url, description, uploaded_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (video_id, body["skill_id"], body["title"], body["video_url"],
+         body.get("description", ""), user["id"], auth_now()),
+    )
+    conn.commit()
+    conn.close()
+    return 200, {"id": video_id}
+
+
+@route("GET", r"/api/admin/videos")
+def list_videos_admin(handler, match, body):
+    conn = get_connection()
+    _, err = _require_role(conn, handler, "admin")
+    if err:
+        conn.close()
+        return err
+    rows = conn.execute("SELECT * FROM lesson_videos ORDER BY created_at DESC").fetchall()
+    conn.close()
+    return 200, {"videos": [dict(r) for r in rows]}
+
+
+@route("DELETE", r"/api/admin/videos/(?P<video_id>[\w-]+)")
+def delete_video(handler, match, body):
+    conn = get_connection()
+    _, err = _require_role(conn, handler, "admin")
+    if err:
+        conn.close()
+        return err
+    conn.execute("DELETE FROM lesson_videos WHERE id=?", (match["video_id"],))
+    conn.commit()
+    conn.close()
+    return 200, {"ok": True}
+
+
+@route("GET", r"/api/skills/(?P<skill_id>[\w-]+)/videos")
+def list_videos_public(handler, match, body):
+    """يستخدمها الطالب لمشاهدة فيديوهات مهارة معينة — لا يحتاج صلاحية مشرف."""
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT id, title, video_url, description FROM lesson_videos WHERE skill_id=? ORDER BY created_at",
+        (match["skill_id"],),
+    ).fetchall()
+    conn.close()
+    return 200, {"videos": [dict(r) for r in rows]}
+
+
+# ============================================================
+# إدارة المحتوى: أسئلة اختبار المستوى (مشرف فقط للكتابة)
+# ============================================================
+
+@route("POST", r"/api/admin/questions")
+def create_question(handler, match, body):
+    conn = get_connection()
+    _, err = _require_role(conn, handler, "admin")
+    if err:
+        conn.close()
+        return err
+    question_id = body.get("id") or str(uuid.uuid4())
+    conn.execute(
+        """INSERT INTO questions (id, skill_id, difficulty_rating, text, options, correct_index, type)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (question_id, body["skill_id"], body["difficulty"], body["text"],
+         json.dumps(body["options"], ensure_ascii=False), body["correct_index"], body.get("type", "mcq")),
+    )
+    conn.commit()
+    conn.close()
+    return 200, {"id": question_id}
+
+
+@route("GET", r"/api/admin/questions")
+def list_questions_admin(handler, match, body):
+    conn = get_connection()
+    _, err = _require_role(conn, handler, "admin")
+    if err:
+        conn.close()
+        return err
+    rows = conn.execute("SELECT * FROM questions ORDER BY skill_id").fetchall()
+    conn.close()
+    result = []
+    for r in rows:
+        d = dict(r)
+        d["options"] = json.loads(d["options"])
+        result.append(d)
+    return 200, {"questions": result}
+
+
+@route("DELETE", r"/api/admin/questions/(?P<question_id>[\w-]+)")
+def delete_question(handler, match, body):
+    conn = get_connection()
+    _, err = _require_role(conn, handler, "admin")
+    if err:
+        conn.close()
+        return err
+    conn.execute("DELETE FROM questions WHERE id=?", (match["question_id"],))
+    conn.commit()
+    conn.close()
+    return 200, {"ok": True}
+
+
+# ============================================================
 # HTTP Handler
 # ============================================================
 
@@ -329,8 +557,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Bootstrap-Secret")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -364,11 +592,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._dispatch("POST")
 
+    def do_DELETE(self):
+        self._dispatch("DELETE")
+
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Bootstrap-Secret")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
         self.end_headers()
 
     def log_message(self, format, *args):

@@ -37,7 +37,65 @@ python3 server.py
 
 ## الـ Endpoints
 
-### 1. تسجيل طالب جديد
+### نظام الهوية (جديد)
+
+**تسجيل طالب جديد:**
+```bash
+curl -X POST localhost:8000/api/auth/register \
+  -d '{"username":"sara_q","password":"secret123","goal":"admission","weekly_time_available":90}'
+```
+يرجع `token` استخدمه في كل الطلبات اللاحقة كترويسة: `Authorization: Bearer <token>`
+
+**تسجيل دخول:**
+```bash
+curl -X POST localhost:8000/api/auth/login \
+  -d '{"username":"sara_q","password":"secret123"}'
+```
+
+**تسجيل خروج:**
+```bash
+curl -X POST localhost:8000/api/auth/logout \
+  -H "Authorization: Bearer <token>"
+```
+
+### تأسيس حساب المشرف (مرة واحدة فقط)
+
+أولاً، اضبط متغير بيئة `ADMIN_BOOTSTRAP_SECRET` بقيمة سرية من عندك (في إعدادات الاستضافة).
+بعدها نادِ هذا المسار مرة واحدة فقط:
+```bash
+curl -X POST localhost:8000/api/admin/bootstrap \
+  -H "X-Bootstrap-Secret: <نفس القيمة السرية>" \
+  -d '{"username":"admin1","password":"كلمة مرور قوية 8 أحرف+"}'
+```
+بعدها سجّل دخول عادي بـ `/api/auth/login` واستخدم `token` مع كل مسارات `/api/admin/*`.
+
+### إدارة المحتوى (مشرف فقط، تحتاج `Authorization: Bearer <admin_token>`)
+
+```bash
+# رفع فيديو
+curl -X POST localhost:8000/api/admin/videos -H "Authorization: Bearer <token>" \
+  -d '{"skill_id":"algebra","title":"شرح الجبر","video_url":"https://...","description":"..."}'
+
+# عرض كل الفيديوهات
+curl localhost:8000/api/admin/videos -H "Authorization: Bearer <token>"
+
+# حذف فيديو
+curl -X DELETE localhost:8000/api/admin/videos/<video_id> -H "Authorization: Bearer <token>"
+
+# إضافة سؤال اختبار مستوى
+curl -X POST localhost:8000/api/admin/questions -H "Authorization: Bearer <token>" \
+  -d '{"skill_id":"algebra","difficulty":500,"text":"...","options":["أ","ب","ج","د"],"correct_index":1}'
+
+# حذف سؤال
+curl -X DELETE localhost:8000/api/admin/questions/<question_id> -H "Authorization: Bearer <token>"
+```
+
+**مسار عام (بدون صلاحية) لعرض فيديوهات مهارة معينة للطالب:**
+```bash
+curl localhost:8000/api/skills/algebra/videos
+```
+
+### 1. تسجيل طالب جديد (الطريقة القديمة، بدون حساب دائم)
 ```bash
 curl -X POST localhost:8000/api/students/onboarding \
   -d '{"goal":"admission","weekly_time_available":90}'
